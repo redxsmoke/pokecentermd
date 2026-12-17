@@ -183,6 +183,7 @@ class VendorSession:
                         embed.add_field(name='Cards (continued)', value=block[start:start+1000] or '—', inline=False)
         if completed:
             embed.add_field(name='✅ Transaction completed', value=f'**Transaction #{self.transaction_id}**', inline=False)
+            embed.set_footer(text='Finish or add another transaction.')
         elif final:
             embed.set_footer(text='Review amounts, then select Complete Transaction to save to the database.')
         return embed
@@ -212,14 +213,21 @@ class CustomerNameModal(discord.ui.Modal, title='Vendor Calculator · Customer')
     customer_name = discord.ui.TextInput(label='Customer Name (Optional)', required=False,
                                           placeholder='Leave blank for Walk-in Customer', max_length=100)
 
-    def __init__(self, owner_id, guild_id):
+    def __init__(self, owner_id, guild_id, previous_view=None, previous_message=None):
         super().__init__()
         self.owner_id, self.guild_id = owner_id, guild_id
+        self.previous_view = previous_view
+        self.previous_message = previous_message
 
     async def on_submit(self, interaction):
         if interaction.user.id != self.owner_id or interaction.guild_id != self.guild_id:
             await interaction.response.send_message('This session is not yours.', ephemeral=True)
             return
+        if self.previous_view is not None:
+            if self.previous_view.closed or self.previous_view.is_finished():
+                await interaction.response.send_message('This calculator has already ended or continued.', ephemeral=True)
+                return
+            self.previous_view.closed = True
         session = VendorSession(self.owner_id, self.guild_id,
                                 str(self.customer_name).strip() or 'Walk-in Customer')
         await interaction.response.send_message(embed=session.embed(heading=(
@@ -228,6 +236,14 @@ class CustomerNameModal(discord.ui.Modal, title='Vendor Calculator · Customer')
             '💵 **Buying:** You buy cards from the customer.\n'
             '🛒 **Selling:** Customer buys cards from you without a trade-in.')),
             view=StartView(session), ephemeral=False)
+        if self.previous_view is not None:
+            self.previous_view.stop()
+            try:
+                receipt = self.previous_view.session.embed('✅ Vendor Transaction · Completed', final=True, completed=True)
+                receipt.remove_footer()
+                await self.previous_message.edit(embed=receipt, view=None)
+            except discord.HTTPException:
+                pass
 
 
 class StartView(OwnerView):
@@ -309,6 +325,8 @@ class PercentView(OwnerView):
     async def p85(self, i, b): await self.choose(i, Decimal(85))
     @discord.ui.button(label='90%', row=0, style=discord.ButtonStyle.primary)
     async def p90(self, i, b): await self.choose(i, Decimal(90))
+    @discord.ui.button(label='100%', row=1, style=discord.ButtonStyle.primary)
+    async def p100(self, i, b): await self.choose(i, Decimal(100))
     @discord.ui.button(label='Custom', row=1, style=discord.ButtonStyle.secondary)
     async def custom(self, i, b): await i.response.send_modal(CustomPercentModal(self.session))
 
@@ -579,6 +597,43 @@ class AdjustFinalAmountModal(discord.ui.Modal, title='Adjust Final Amount'):
             view=CompleteView(s))
 
 
+class CompletedTransactionView(discord.ui.View):
+    """Post-save controls; never reopen or modify the saved transaction."""
+    def __init__(self, session: VendorSession):
+        super().__init__(timeout=900)
+        self.session = session
+        self.closed = False
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.session.owner_id or interaction.guild_id != self.session.guild_id:
+            await interaction.response.send_message('Only the admin who started this calculator can use its controls.', ephemeral=True)
+            return False
+        if self.closed:
+            await interaction.response.send_message('This calculator has already ended or continued.', ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label='Finish', emoji='✅', style=discord.ButtonStyle.success)
+    async def finish(self, interaction, button):
+        if self.closed:
+            await interaction.response.send_message('This calculator has already ended or continued.', ephemeral=True)
+            return
+        self.closed = True
+        self.stop()
+        receipt = self.session.embed('✅ Vendor Transaction · Completed', final=True, completed=True)
+        receipt.remove_footer()
+        await interaction.response.edit_message(embed=receipt, view=None)
+
+    @discord.ui.button(label='Add Another Transaction', emoji='➕', style=discord.ButtonStyle.primary)
+    async def another(self, interaction, button):
+        if self.closed:
+            await interaction.response.send_message('This calculator has already ended or continued.', ephemeral=True)
+            return
+        await interaction.response.send_modal(CustomerNameModal(
+            self.session.owner_id, self.session.guild_id,
+            previous_view=self, previous_message=interaction.message))
+
+
 class CompleteView(OwnerView):
     @discord.ui.button(label='Adjust Final Amount', emoji='✏️', style=discord.ButtonStyle.primary)
     async def adjust(self, interaction, button):
@@ -611,7 +666,7 @@ class CompleteView(OwnerView):
             self.stop()
             try:
                 await interaction.edit_original_response(embed=s.embed('✅ Vendor Transaction · Completed',
-                    final=True, completed=True), view=None)
+                    final=True, completed=True), view=CompletedTransactionView(s))
             except discord.HTTPException:
                 # Data was saved even if Discord couldn't update the receipt.
                 await interaction.followup.send(f'✅ Transaction #{transaction_id} saved, but the receipt could not be updated.', ephemeral=True)
