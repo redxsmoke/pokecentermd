@@ -4,6 +4,7 @@ from typing import Dict, Set, List
 
 import discord
 from discord.ext import commands, tasks
+from discord import app_commands
 import pytz
 
 
@@ -384,36 +385,90 @@ class ClaimSaleRuntime(commands.Cog):
         self.claimed_users_by_guild: Dict[int, Set[int]] = {}
 
         self.claim_sale_task = self.check_claim_sales
+        self.enabled_guilds: Set[int] = set()
+        self.settings_loaded = False
+        self.settings_lock = asyncio.Lock()
+        self.active_guild_id = None
 
-    # ============================================================
-    # ENSURE LOOP STARTS ON READY (Railway sometimes misses this)
-    # ============================================================
+    async def initialize_settings(self):
+        async with self.settings_lock:
+            if not self.settings_loaded:
+                async with self.bot.db.acquire() as conn:
+                    rows = await conn.fetch("SELECT guild_id FROM guild_settings WHERE claim_sale_enabled IS TRUE")
+                self.enabled_guilds = {int(row["guild_id"]) for row in rows}
+                self.settings_loaded = True
+            if self.enabled_guilds and not self.claim_sale_task.is_running():
+                self.claim_sale_task.start()
+
     @commands.Cog.listener()
     async def on_ready(self):
         try:
-            if not self.claim_sale_task.is_running():
-                print("[CLAIM SALE] Starting claim sale task loop...", flush=True)
-                self.claim_sale_task.start()
+            await self.initialize_settings()
         except Exception as e:
-            print("[CLAIM SALE][ERROR] Failed to start loop on_ready:", e, flush=True)
+            print("[CLAIM SALE] Settings initialization failed:", e, flush=True)
 
-    # ============================================================
-    # ENSURE LOOP RESTARTS AFTER DISCORD RECONNECT (Railway issue)
-    # ============================================================
     @commands.Cog.listener()
     async def on_resumed(self):
-        try:
-            if not self.claim_sale_task.is_running():
-                print("[CLAIM SALE] Resumed — restarting claim sale loop...", flush=True)
-                self.claim_sale_task.start()
-        except Exception as e:
-            print("[CLAIM SALE][ERROR] Failed to restart loop on_resumed:", e, flush=True)
+        await self.on_ready()
+
+    def cog_unload(self):
+        self.claim_sale_task.cancel()
+
+    async def can_manage(self, interaction):
+        if not interaction.guild_id:
+            return False
+        async with self.bot.db.acquire() as conn:
+            admin_id = await conn.fetchval(
+                "SELECT admin_id FROM guild_settings WHERE guild_id = $1", interaction.guild_id)
+        return str(admin_id) == str(interaction.user.id)
+
+    def settings_embed(self, guild_id):
+        enabled = guild_id in self.enabled_guilds
+        return discord.Embed(title="Claim Sale Settings", description=(
+            "**Enabled** — scheduled sales are checked every minute for this server." if enabled else
+            "**Disabled** — scheduled sales and shop restrictions are off for this server."),
+            color=discord.Color.green() if enabled else discord.Color.red())
+
+    async def set_enabled(self, guild_id, enabled):
+        async with self.settings_lock:
+            if not enabled and self.active_guild_id == guild_id:
+                return False
+            async with self.bot.db.acquire() as conn:
+                result = await conn.execute("UPDATE guild_settings SET claim_sale_enabled = $1 WHERE guild_id = $2", enabled, guild_id)
+            if result != "UPDATE 1":
+                raise RuntimeError("Guild settings row not found or not unique")
+            if enabled:
+                self.enabled_guilds.add(guild_id)
+                if not self.claim_sale_task.is_running():
+                    self.claim_sale_task.start()
+            else:
+                self.enabled_guilds.discard(guild_id)
+                if not self.enabled_guilds:
+                    task = self.claim_sale_task.get_task()
+                    self.claim_sale_task.cancel()
+                    if task is not None:
+                        await asyncio.gather(task, return_exceptions=True)
+            return True
+
+    @app_commands.command(name="claimsaletoggle", description="Enable or disable automatic claim sales for this server.")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    async def claimsaletoggle(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        if not await self.can_manage(interaction):
+            await interaction.followup.send("Only the configured guild admin can change this setting.", ephemeral=True)
+            return
+        await self.initialize_settings()
+        await interaction.followup.send(embed=self.settings_embed(interaction.guild_id), view=ClaimSaleToggleView(self, interaction.guild_id), ephemeral=True)
 
     # ============================================================
     # MAIN CLAIM SALE LOOP
     # ============================================================
     @tasks.loop(minutes=1)
     async def check_claim_sales(self):
+        if not self.enabled_guilds:
+            self.claim_sale_task.stop()
+            return
         try:
             now = datetime.datetime.now(self.est)
             print(f"[CLAIM SALE LOOP] Tick at {now}", flush=True)
@@ -424,10 +479,13 @@ class ClaimSaleRuntime(commands.Cog):
                     SELECT *
                     FROM claim_sales
                     WHERE is_ran = FALSE
-                    """
+                      AND guild_id = ANY($1::bigint[])
+                    """, list(self.enabled_guilds)
                 )
 
             for sale in rows:
+                if int(sale["guild_id"]) not in self.enabled_guilds:
+                    continue
                 sale_id = sale["claim_sale_id"]
 
                 naive_dt = datetime.datetime.combine(
@@ -457,20 +515,33 @@ class ClaimSaleRuntime(commands.Cog):
                 if datetime.timedelta(minutes=0) < delta <= datetime.timedelta(hours=1):
                     if not cached["one_hour_sent"]:
                         print(f"[CLAIM SALE] sending 1 hour warning for sale_id={sale_id}", flush=True)
-                        await self.send_warning_embed(sale, start_dt, "1 hour")
+                        async with self.settings_lock:
+                            if int(sale["guild_id"]) not in self.enabled_guilds:
+                                continue
+                            await self.send_warning_embed(sale, start_dt, "1 hour")
                         cached["one_hour_sent"] = True
 
                 if datetime.timedelta(minutes=0) < delta <= datetime.timedelta(minutes=10):
                     if not cached["ten_min_sent"]:
                         print(f"[CLAIM SALE] sending 10 minute warning for sale_id={sale_id}", flush=True)
-                        await self.send_warning_embed(sale, start_dt, "10 minutes")
+                        async with self.settings_lock:
+                            if int(sale["guild_id"]) not in self.enabled_guilds:
+                                continue
+                            await self.send_warning_embed(sale, start_dt, "10 minutes")
                         cached["ten_min_sent"] = True
 
                 if delta <= datetime.timedelta(seconds=0):
                     if not cached["started"]:
                         print(f"[CLAIM SALE] starting claim sale sale_id={sale_id}", flush=True)
-                        cached["started"] = True
-                        await self.start_claim_sale(sale)
+                        async with self.settings_lock:
+                            if int(sale["guild_id"]) not in self.enabled_guilds:
+                                continue
+                            cached["started"] = True
+                            self.active_guild_id = int(sale["guild_id"])
+                        try:
+                            await self.start_claim_sale(sale)
+                        finally:
+                            self.active_guild_id = None
 
         except Exception as e:
             print("[CLAIM SALE LOOP ERROR]", e, flush=True)
@@ -919,6 +990,8 @@ class ClaimSaleRuntime(commands.Cog):
         pass
 
     async def is_shop_blocked(self, guild_id: int) -> bool:
+        if guild_id not in self.enabled_guilds:
+            return False
 
         now = datetime.datetime.now(self.est)
         print(f"[CLAIM SALE] is_shop_blocked check guild_id={guild_id} now={now}")
@@ -952,6 +1025,42 @@ class ClaimSaleRuntime(commands.Cog):
 
         print("[CLAIM SALE] shop is not blocked")
         return False
+
+
+class ClaimSaleToggleView(discord.ui.View):
+    def __init__(self, runtime, guild_id):
+        super().__init__(timeout=300)
+        self.runtime = runtime
+        self.guild_id = guild_id
+        self.enable.disabled = guild_id in runtime.enabled_guilds
+        self.disable.disabled = guild_id not in runtime.enabled_guilds
+
+    async def interaction_check(self, interaction):
+        if interaction.guild_id == self.guild_id and await self.runtime.can_manage(interaction):
+            return True
+        await interaction.response.send_message("You cannot change this server setting.", ephemeral=True)
+        return False
+
+    async def change(self, interaction, enabled):
+        await interaction.response.defer()
+        try:
+            if not await self.runtime.set_enabled(self.guild_id, enabled):
+                await interaction.followup.send("A claim sale is active. Wait until it concludes before disabling.", ephemeral=True)
+                return
+        except Exception as e:
+            print("[CLAIM SALE] Toggle failed:", e, flush=True)
+            await interaction.followup.send("Unable to update claim sale settings. Please retry.", ephemeral=True)
+            return
+        await interaction.edit_original_response(embed=self.runtime.settings_embed(self.guild_id), view=ClaimSaleToggleView(self.runtime, self.guild_id))
+        self.stop()
+
+    @discord.ui.button(label="Enable Claim Sales", style=discord.ButtonStyle.success)
+    async def enable(self, interaction, button):
+        await self.change(interaction, True)
+
+    @discord.ui.button(label="Disable Claim Sales", style=discord.ButtonStyle.danger)
+    async def disable(self, interaction, button):
+        await self.change(interaction, False)
 
 
 async def setup(bot: commands.Bot):
